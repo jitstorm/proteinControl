@@ -67,6 +67,16 @@ uint8_t RobotArmDriver_StartPhase(RobotAxisId_t axis, int8_t direction,
                                   uint32_t steps, uint32_t start_frequency,
                                   uint32_t terminal_frequency,
                                   uint32_t acceleration_time_ms);
+/**
+ * 在 DMA 已停止且 STEP 保持低电平时预先写入 X/Y 驱动器 DIR。
+ *
+ * 仅供 0x39 反向边界使用；调用方必须在非阻塞建立等待后才重新输出 STEP。
+ *
+ * @param axis 要切换方向的 X 或 Y 机械轴。
+ * @param direction 下一条 Phase 的逻辑正负方向。
+ * @return DIR 已安全写入时返回 1，否则返回 0。
+ */
+uint8_t RobotArmDriver_PreparePhaseDirection(RobotAxisId_t axis, int8_t direction);
 /** 停止指定逻辑轴的既有 DMA 步进驱动。 */
 void RobotArmDriver_Stop(RobotAxisId_t axis);
 /** 查询指定逻辑轴的既有 DMA 步进驱动是否忙碌。 */

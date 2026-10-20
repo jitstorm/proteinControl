@@ -278,6 +278,25 @@ uint8_t RobotArmDriver_StartPhase(RobotAxisId_t axis, int8_t direction,
     return 0u;
 }
 
+/** 在反向 Phase 启动前写入实际 DIR 电平，不产生 STEP 脉冲。 */
+uint8_t RobotArmDriver_PreparePhaseDirection(RobotAxisId_t axis, int8_t direction)
+{
+    if (RobotArmDriver_IsBusy(axis)) return 0u;
+    if (axis == ROBOT_AXIS_X)
+    {
+        Stepper2_SetDirection(RobotArmDriver_GetDirectionLevel(
+            direction, ROBOT_ARM_X_POSITIVE_DIR_LEVEL));
+        return 1u;
+    }
+    if (axis == ROBOT_AXIS_Y)
+    {
+        RobotArmDriver_SetPb11Direction(RobotArmDriver_GetDirectionLevel(
+            direction, ROBOT_ARM_Y_POSITIVE_DIR_LEVEL));
+        return 1u;
+    }
+    return 0u;
+}
+
 /** 停止指定逻辑轴的既有 DMA 步进驱动。 */
 void RobotArmDriver_Stop(RobotAxisId_t axis)
 {
