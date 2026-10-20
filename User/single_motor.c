@@ -2,7 +2,7 @@
 #include "shift_register.h"
 #include "shift_register_input.h"
 
-#define SINGLE_MOTOR_SENSOR_DEBOUNCE_MS 30u
+#define SINGLE_MOTOR_SENSOR_DEBOUNCE_MS 5u
 
 SingleMotorControl g_single_motors[SINGLE_MOTOR_COUNT];
 volatile uint32_t g_single_motor_error_count = 0u;
