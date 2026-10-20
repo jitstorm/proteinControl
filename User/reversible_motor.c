@@ -170,26 +170,71 @@ static void ReversibleMotor_ClearTask(ReversibleMotorRuntime *motor,
     motor->stop_reason = reason;
 }
 
+/**
+ * 按串口输入快照的编号判断正反转电机任务是否到达目标传感器值。
+ *
+ * CMD=0x01 的 DATA1 对应 S1~S8，DATA2 对应 S9~S16；采样层已对
+ * 74HC165 原始输入取反，此处不能再次倒序字节，否则会误读其他传感器并提前停机。
+ *
+ * @param motor 当前电机任务，包含从 1 开始的传感器编号和目标逻辑值。
+ * @return 目标传感器的逻辑值相符时返回 1，否则返回 0。
+ */
 static uint8_t ReversibleMotor_IsSensorTriggered(const ReversibleMotorRuntime *motor)
 {
     uint8_t sensor_index = (uint8_t)((motor->sensor_id - 1u) / 8u);
     uint8_t sensor_mask = (uint8_t)(1u << ((motor->sensor_id - 1u) % 8u));
     uint8_t sensor_level;
 
-    sensor_index = (uint8_t)((SHIFT_REGISTER_INPUT_COUNT - 1u) - sensor_index);
     sensor_level = (inputData[sensor_index] & sensor_mask) ? 1u : 0u;
     return (sensor_level == motor->sensor_level) ? 1u : 0u;
 }
 
+/**
+ * 关闭指定正反转电机输出并保存传感器任务终态。
+ *
+ * 必须先记录触发、超时或人工停止，再清理传感器绑定；否则机构回弹后无法判断动作结果。
+ *
+ * @param motor_id 正反转电机编号，范围为 1～4。
+ * @param reason 触发停机的原因，决定本次传感器任务是否成功。
+ */
 static void ReversibleMotor_Stop(uint8_t motor_id, ReversibleMotorStopReason reason)
 {
     ReversibleMotorRuntime *motor = &g_reversible_motors[motor_id - 1u];
 
+    /* 先锁存 0x0B 的终态，再清理传感器绑定；机构回弹不会抹掉触发证据。 */
+    if (motor->sensor_task_status == REV_SENSOR_TASK_RUNNING)
+    {
+        if (reason == REV_STOP_SENSOR)
+        {
+            motor->sensor_task_status = REV_SENSOR_TASK_TRIGGERED;
+        }
+        else if (reason == REV_STOP_TIMEOUT)
+        {
+            motor->sensor_task_status = REV_SENSOR_TASK_TIMEOUT;
+        }
+        else
+        {
+            motor->sensor_task_status = REV_SENSOR_TASK_INTERRUPTED;
+        }
+    }
     ReversibleMotor_HardwareStop(motor_id);
     motor->state = REV_MOTOR_STOPPED;
     ReversibleMotor_ClearTask(motor, reason);
 }
 
+/**
+ * 为指定电机安装新的立即、定时或传感器任务，并处理换向死区。
+ *
+ * 合法的传感器任务从受理时刷新对应电机的旧完成记录，避免上位机误认上次结果。
+ *
+ * @param motor_id 正反转电机编号，范围为 1～4。
+ * @param direction 本次真实输出方向。
+ * @param duration_ms 运行上限，单位毫秒；立即运行模式为 0。
+ * @param sensor_enabled 是否在目标传感器稳定触发时停机。
+ * @param sensor_id 从 1 开始的 74HC165 输入编号；非传感器任务为 0。
+ * @param sensor_level 目标输入逻辑值，0 或 1。
+ * @return 参数合法且任务已安装时返回 1，否则返回 0。
+ */
 static uint8_t ReversibleMotor_ConfigureStart(uint8_t motor_id,
                                               ReversibleMotorState direction,
                                               uint32_t duration_ms,
@@ -206,6 +251,9 @@ static uint8_t ReversibleMotor_ConfigureStart(uint8_t motor_id,
 
     motor = &g_reversible_motors[motor_id - 1u];
     ReversibleMotor_ClearTask(motor, REV_STOP_REPLACED);
+    /* 新命令仅刷新对应电机；0x0B 从受理起覆盖旧结果，避免把上次触发当作本次完成。 */
+    motor->sensor_task_direction = sensor_enabled ? direction : REV_MOTOR_STOPPED;
+    motor->sensor_task_status = sensor_enabled ? REV_SENSOR_TASK_RUNNING : REV_SENSOR_TASK_NONE;
     motor->pending_state = direction;
     motor->pending_direction = direction;
     motor->pending_start = 1u;
@@ -238,7 +286,7 @@ static uint8_t ReversibleMotor_ConfigureStart(uint8_t motor_id,
     return 1u;
 }
 
-/** 初始化五路正反转电机，并确保所有后端输出停止。 */
+/** 初始化四路保留正反转电机，并确保所有后端输出停止。 */
 void ReversibleMotor_Init(void)
 {
     uint8_t index;
@@ -248,6 +296,8 @@ void ReversibleMotor_Init(void)
     {
         g_reversible_motors[index].state = REV_MOTOR_STOPPED;
         ReversibleMotor_ClearTask(&g_reversible_motors[index], REV_STOP_NONE);
+        g_reversible_motors[index].sensor_task_direction = REV_MOTOR_STOPPED;
+        g_reversible_motors[index].sensor_task_status = REV_SENSOR_TASK_NONE;
         ReversibleMotor_HardwareStop((uint8_t)(index + 1u));
     }
 }

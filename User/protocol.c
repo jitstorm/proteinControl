@@ -675,6 +675,17 @@ static uint8_t Protocol_SendCmd08Reply(uint8_t *data)
     return 0u;
 }
 
+/**
+ * 回应 CMD=0x07 的单字节定时参数校验结果。
+ *
+ * ACK 仅表示 MCU 已接受或拒绝参数，不代表 MT 已完成动作。该旧回应格式
+ * 保持 DATA1=电机编号、DATA2=100ms 时间、DATA3=结果，避免改变 CMD=0x07。
+ *
+ * @param cmd 需要回应的原始命令字。
+ * @param motor_id 请求控制的 MT1~MT19 编号。
+ * @param time_100ms 以 100ms 为单位的单字节超时时间。
+ * @param result 参数校验或任务启动结果。
+ */
 static void Protocol_SendSingleMotorTimedResult(uint8_t cmd, uint8_t motor_id,
                                                 uint8_t time_100ms,
                                                 uint8_t result)
@@ -691,6 +702,33 @@ static void Protocol_SendSingleMotorTimedResult(uint8_t cmd, uint8_t motor_id,
     send_frame(cmd, response);
 }
 
+/**
+ * 回应 CMD=0x06 的 16 位单向电机定时参数校验结果。
+ *
+ * ACK 只表示 MCU 已接受或拒绝参数，不代表 MT 已完成动作。DATA2 为低字节、
+ * DATA3 为高字节；DATA4 承载结果，使主机可核对完整的 0~65535 时间值。
+ *
+ * @param cmd 需要回应的原始命令字。
+ * @param motor_id 请求控制的 MT1~MT19 编号。
+ * @param time_100ms 以 100ms 为单位的小端 16 位定时时间。
+ * @param result 参数校验或任务启动结果。
+ */
+static void Protocol_SendSingleMotorTimed16Result(uint8_t cmd, uint8_t motor_id,
+                                                  uint16_t time_100ms,
+                                                  uint8_t result)
+{
+    uint8_t response[6] = {0u};
+
+    response[0] = motor_id;
+    response[1] = (uint8_t)(time_100ms & 0x00FFu);
+    response[2] = (uint8_t)(time_100ms >> 8);
+    response[3] = result;
+    if (result != SINGLE_MOTOR_RESULT_OK)
+    {
+        SingleMotor_RecordError(result);
+    }
+    send_frame(cmd, response);
+}
 
 static void Protocol_SendReversibleMotorResult(uint8_t cmd, uint8_t result,
                                                uint8_t motor_id)
@@ -732,10 +770,21 @@ static uint8_t Protocol_GetReversibleMotorStateForResponse(ReversibleMotorState 
 }
 
 
+/**
+ * 分发一帧已完成校验的串口命令。
+ *
+ * 该函数只在主循环从接收队列取出完整帧后调用。对于 CMD=0x06，DATA2/DATA3
+ * 按小端组成 100ms 单位的 16 位运行时长；ACK 表示参数已受理，实际 MT 停机
+ * 仍由单向电机任务在时长结束后执行。
+ *
+ * @param cmd 已通过帧校验的命令字。
+ * @param data 对应 DATA1~DATA6 数据；调用方必须提供六个字节。
+ */
 void handle_command(uint8_t cmd, uint8_t *data)
 {
     uint32_t duration_ms;
     uint16_t timeout_100ms;
+    uint16_t duration_100ms;
     uint16_t mixer_speed;
     uint8_t bitmap[3];
 
@@ -767,28 +816,29 @@ void handle_command(uint8_t cmd, uint8_t *data)
         send_frame(cmd, data);
         break;
     case 0x06:
+        /* DATA2 ???????????????DATA3 ???????????????16 ??????????????? 100ms ???????????? */
+        duration_100ms = (uint16_t)data[1] | ((uint16_t)data[2] << 8);
         if (data[0] < 1u || data[0] > SINGLE_MOTOR_COUNT)
         {
-            Protocol_SendSingleMotorTimedResult(cmd, data[0], data[1],
+            Protocol_SendSingleMotorTimed16Result(cmd, data[0], duration_100ms,
                                                 SINGLE_MOTOR_RESULT_INVALID_MOTOR);
             break;
         }
-        if (!Protocol_IsAllZero(data, 2u))
+        if (!Protocol_IsAllZero(data, 3u))
         {
-            Protocol_SendSingleMotorTimedResult(cmd, data[0], data[1],
+            Protocol_SendSingleMotorTimed16Result(cmd, data[0], duration_100ms,
                                                 SINGLE_MOTOR_RESULT_INVALID_ACTION);
             break;
         }
-        /* 文档约定 DATA2 �?100ms 单位的单字节定时时间�?*/
-        duration_ms = (uint32_t)data[1] * 100u;
+        duration_ms = (uint32_t)duration_100ms * 100u;
         if (duration_ms == 0u)
         {
-            Protocol_SendSingleMotorTimedResult(cmd, data[0], data[1],
+            Protocol_SendSingleMotorTimed16Result(cmd, data[0], duration_100ms,
                                                 SINGLE_MOTOR_RESULT_INVALID_TIME);
             break;
         }
         SingleMotor_StartTimed(data[0], duration_ms);
-        Protocol_SendSingleMotorTimedResult(cmd, data[0], data[1],
+        Protocol_SendSingleMotorTimed16Result(cmd, data[0], duration_100ms,
                                             SINGLE_MOTOR_RESULT_OK);
         break;
     case 0x07:
@@ -971,6 +1021,39 @@ void handle_command(uint8_t cmd, uint8_t *data)
         data[4] = 0u;
         data[5] = 0u;
         send_frame(cmd, data);
+        break;
+    case 0x0E:
+        /* DATA1=����ת�����ţ�DATA2=���� 0x0B �ķ��������ֽڱ���Ϊ�㡣 */
+        if (data[0] < 1u || data[0] > REVERSIBLE_MOTOR_COUNT)
+        {
+            Protocol_SendReversibleMotorResult(cmd, SINGLE_MOTOR_RESULT_INVALID_MOTOR, data[0]);
+            break;
+        }
+        if (data[1] < 1u || data[1] > 2u || !Protocol_IsAllZero(data, 2u))
+        {
+            Protocol_SendReversibleMotorResult(cmd, SINGLE_MOTOR_RESULT_INVALID_ACTION, data[0]);
+            break;
+        }
+        /* �ذ� DATA1=�����DATA2=�����DATA3=����DATA4=������̬��
+         * DATA5=��ǰ���״̬��DATA6=ͣ��ԭ�򣻲�ѯ��������̬�� */
+        {
+            const ReversibleMotorRuntime *motor = &g_reversible_motors[data[0] - 1u];
+            uint8_t motor_id = data[0];
+            uint8_t direction = data[1];
+            ReversibleMotorSensorTaskStatus status = REV_SENSOR_TASK_NONE;
+
+            if (motor->sensor_task_direction == (ReversibleMotorState)direction)
+            {
+                status = motor->sensor_task_status;
+            }
+            data[0] = SINGLE_MOTOR_RESULT_OK;
+            data[1] = motor_id;
+            data[2] = direction;
+            data[3] = (uint8_t)status;
+            data[4] = Protocol_GetReversibleMotorStateForResponse(motor->state);
+            data[5] = (status == REV_SENSOR_TASK_NONE) ? 0u : (uint8_t)motor->stop_reason;
+            send_frame(cmd, data);
+        }
         break;
     case 0x0D:
         /* 0x0D �ǽ��� PWM ��ѯ�����󲻺��������ظ�ʹ�ù̶����ֽ�״̬���֡� */

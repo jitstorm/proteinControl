@@ -25,6 +25,21 @@ typedef enum
     REV_STOP_PARAM_ERROR
 } ReversibleMotorStopReason;
 
+/** CMD=0x0B 传感器任务的锁存结果，供上位机在机构回弹后查询。 */
+typedef enum
+{
+    /** 当前电机尚未接受过传感器任务，或已被其他运行命令清除。 */
+    REV_SENSOR_TASK_NONE = 0,
+    /** 传感器任务仍在运行，包括换向死区等待。 */
+    REV_SENSOR_TASK_RUNNING,
+    /** 目标传感器稳定达到指定逻辑值，电机已停止。 */
+    REV_SENSOR_TASK_TRIGGERED,
+    /** 未等到目标传感器，超时后电机已停止。 */
+    REV_SENSOR_TASK_TIMEOUT,
+    /** 任务被停止或其他命令覆盖，不能作为传感器到位成功。 */
+    REV_SENSOR_TASK_INTERRUPTED
+} ReversibleMotorSensorTaskStatus;
+
 /** 正反转电机任务类型，用于区分立即、定时、传感器和换向等待状态。 */
 typedef enum
 {
@@ -52,6 +67,10 @@ typedef struct
     uint8_t pending_start;
     uint32_t direction_dead_time_ms;
     ReversibleMotorStopReason stop_reason;
+    /** 最近一次 0x0B 任务的方向；停机后保留，供 0x0E 核对。 */
+    ReversibleMotorState sensor_task_direction;
+    /** 最近一次 0x0B 任务的锁存结果，不依赖回弹后的当前传感器电平。 */
+    ReversibleMotorSensorTaskStatus sensor_task_status;
 } ReversibleMotorRuntime;
 
 typedef ReversibleMotorRuntime ReversibleMotorControl;
