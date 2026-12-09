@@ -107,7 +107,7 @@ static void RobotArmDriver_SetPb11Direction(uint8_t direction_level)
  *
  * 在统一坐标和复位状态机请求方向后，才在此处转换为各轴实际驱动器 DIR 电平；
  * 方向配置集中于本文件，避免机械接线差异扩散到坐标、Home 或 DMA 实现。
- *
+ * 
  * @param axis 要启动的实际机械轴。
  * @param direction 逻辑运动方向，正数表示坐标增加方向。
  * @param steps 本次需要输出的 STEP 脉冲数，必须大于 0。

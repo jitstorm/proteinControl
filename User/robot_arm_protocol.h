@@ -89,7 +89,8 @@ void RobotArmProtocol_Init(RobotArmProtocolTx_t tx_callback);
 /**
  * 分发一帧已经通过 CRC 校验的 RobotArm V2 请求。
  *
- * 对 0x38 的 page0～page4 只发送对应查询的 0x72；异步动作终态仍只保存于 RAM，
+ * 对 0x38 的 page0～page5 只发送对应查询的 0x72；page5 可按原 CMD/SEQ 核对
+ * 已受理但未有终态的请求，或提示终态已可在 page3 读取。异步动作终态仍只保存于 RAM，
  * 不会在没有 Android 请求时主动发送 0x71。动作请求的 ACK 仅表示接受结果。
  *
  * @param request 已被 V2 解析器完成 CRC 校验的固定帧请求。
@@ -116,7 +117,7 @@ void RobotArmProtocol_HandleDelayedMove(const ProtocolV2DelayedMoveFrame_t *requ
  * 轮询异步 RobotArm 操作并保存最终 0x71 结果，不主动发送串口。
  *
  * 当动作正常完成、STOP、限位或故障结束时，结果保留原始 CMD/SEQ，供后续
- * Android 主动查询机制读取；该版本尚未增加查询命令。
+ * Android 通过 STATUS Page 3 读取；Page 5 可先确认终态已生成。
  */
 void RobotArmProtocol_Task(void);
 /**

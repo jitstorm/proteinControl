@@ -275,7 +275,7 @@ static void ProtocolV2_ProcessCandidate(void)
     }
     ProtocolV2_ResyncCandidate();
 }
-
+                     
 /** 初始化固定 24B 协议解析器及 V1/V2 帧队列。 */
 void ProtocolV2_Init(void)
 {

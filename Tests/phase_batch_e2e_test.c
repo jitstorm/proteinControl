@@ -101,6 +101,12 @@ uint8_t RobotArmDriver_StartPhase(RobotAxisId_t axis, int8_t direction,
     s_phase_acceleration_time_ms[axis] = acceleration_time_ms;
     return 1u;
 }
+/** 模拟反向边界写 DIR；真实硬件的非阻塞建立等待由协议层以 millis 推进。 */
+uint8_t RobotArmDriver_PreparePhaseDirection(RobotAxisId_t axis, int8_t direction)
+{
+    (void)direction;
+    return ((axis == ROBOT_AXIS_X) || (axis == ROBOT_AXIS_Y)) ? 1u : 0u;
+}
 /** 模拟实际 DMA 停机，并记录是否在同向连续 Phase 的中间边界错误停止。 */
 void RobotArmDriver_Stop(RobotAxisId_t axis)
 {
@@ -548,6 +554,113 @@ int main(void)
     TestFeed(guarded.raw, length, 1u);
     TEST_CHECK(TestAckCount() == 1u && s_tx[0].data[1] == ROBOT_ARM_ACK_REJECTED &&
                s_start_count[ROBOT_AXIS_X] == 0u);
+
+    /* Test 21：低速边界反向先写 DIR 并等待 1ms，期间不得输出下一段 STEP。 */
+    TestReset(); length = TestBuildBatch(guarded.raw, 129u, 12u, 2u, 0u);
+    TestWriteI24(&guarded.raw[11u], 1000);
+    TestWriteI24(&guarded.raw[14u], 0);
+    TestWriteI24(&guarded.raw[(uint16_t)(11u + PROTOCOL_V2_PHASE_SIZE)], 0);
+    TestWriteI24(&guarded.raw[(uint16_t)(14u + PROTOCOL_V2_PHASE_SIZE)], 0);
+    ProtocolV2_WriteU16LE(&guarded.raw[20u], 500u);
+    ProtocolV2_WriteU16LE(&guarded.raw[(uint16_t)(20u + PROTOCOL_V2_PHASE_SIZE)], 1000u);
+    ProtocolV2_WriteU16LE(&guarded.raw[length - 2u],
+                          ProtocolV2_CalculateCrc(guarded.raw, (uint16_t)(length - 2u)));
+    TestFeed(guarded.raw, length, 1u); TestTick();
+    TEST_CHECK(s_start_count[ROBOT_AXIS_X] == 1u);
+    TestCompleteAxis(ROBOT_AXIS_X); TestTick();
+    TEST_CHECK(s_start_count[ROBOT_AXIS_X] == 1u);
+    s_now_ms = 1u; TestTick();
+    TEST_CHECK(s_start_count[ROBOT_AXIS_X] == 2u && s_phase_start[ROBOT_AXIS_X] == 500u);
+
+    /* Test 22：中间 Phase 的 Y 理论零点尚未触发 S2 时，必须等待补充找零确认后再续启。
+     * 第 1 条 Y 以 450 steps/s 结束，允许第 2 条反向到零；S2 命中前禁止启动第 3 条，
+     * 命中后应正常完成整个 Batch，不能把暂时空闲误报为 DRIVER_ERROR。 */
+    TestReset(); length = TestBuildBatch(guarded.raw, 130u, 13u, 3u, 0u);
+    for (index = 0u; index < 3u; index++)
+    {
+        offset = (uint16_t)(11u + index * PROTOCOL_V2_PHASE_SIZE);
+        TestWriteI24(&guarded.raw[offset], (int32_t)(100u * (index + 1u)));
+        TestWriteI24(&guarded.raw[offset + 3u], (index == 0u) ? 100 : 0);
+        TestWriteI24(&guarded.raw[offset + 6u], 0);
+        ProtocolV2_WriteU16LE(&guarded.raw[offset + 9u], 1000u);
+        ProtocolV2_WriteU16LE(&guarded.raw[offset + 13u], 450u);
+    }
+    ProtocolV2_WriteU16LE(&guarded.raw[length - 2u],
+                          ProtocolV2_CalculateCrc(guarded.raw, (uint16_t)(length - 2u)));
+    TestFeed(guarded.raw, length, 1u); TestTick();
+    TEST_CHECK(TestAckCount() == 1u && s_tx[0].data[1] == ROBOT_ARM_ACK_ACCEPTED);
+    TestCompleteCurrent();
+    s_now_ms = 1u; TestTick();
+    TEST_CHECK(s_start_count[ROBOT_AXIS_X] == 2u && s_start_count[ROBOT_AXIS_Y] == 2u);
+    TestCompleteAxis(ROBOT_AXIS_X); TestCompleteAxis(ROBOT_AXIS_Y);
+    TEST_CHECK(s_start_count[ROBOT_AXIS_Y] == 3u && s_start_count[ROBOT_AXIS_X] == 2u);
+    TestTick();
+    TEST_CHECK(s_start_count[ROBOT_AXIS_X] == 2u);
+    TestBuildStatusPage3(raw2, 131u); TestFeed(raw2, PROTOCOL_V2_FRAME_SIZE, 1u);
+    TEST_CHECK(s_tx[s_tx_count - 1u].data[1] == 0u);
+    {
+        uint8_t sensors[2] = {2u, 0u};
+        RobotArmSensor_UpdateSnapshot(sensors);
+    }
+    TestTick();
+    TEST_CHECK(s_start_count[ROBOT_AXIS_X] == 3u && s_busy[ROBOT_AXIS_Y] == 0u);
+    TestCompleteAxis(ROBOT_AXIS_X); TestTick();
+    TestBuildStatusPage3(raw2, 131u); TestFeed(raw2, PROTOCOL_V2_FRAME_SIZE, 1u);
+    TEST_CHECK(s_tx[s_tx_count - 1u].data[2] == ROBOT_ARM_CMD_PHASE_BATCH &&
+               s_tx[s_tx_count - 1u].data[6] == ROBOT_ARM_EVENT_COMPLETED &&
+               s_tx[s_tx_count - 1u].data[7] == ROBOT_ARM_OK);
+
+    /* Test 23：按现场四条绝对目标和速度重放；第 2 条 Y=0 的 S2 确认后，
+     * 第 3 条 X 必须先完成 1ms 反向建立，再执行第 4 条并返回原 SEQ 的成功终态。 */
+    TestReset();
+    TEST_CHECK(RobotArm_MoveX(8000, 1000u) == ROBOT_ARM_OK);
+    TestCompleteAxis(ROBOT_AXIS_X); TestTick();
+    TEST_CHECK(RobotArm_MoveY(20864, 1000u) == ROBOT_ARM_OK);
+    TestCompleteAxis(ROBOT_AXIS_Y); TestTick();
+    TEST_CHECK(RobotArm_MoveZ(10000, 1000u) == ROBOT_ARM_OK);
+    TestCompleteAxis(ROBOT_AXIS_Z); TestTick();
+    length = TestBuildBatch(guarded.raw, 930u, 2u, 4u, 0u);
+    for (index = 0u; index < 4u; index++)
+    {
+        offset = (uint16_t)(11u + index * PROTOCOL_V2_PHASE_SIZE);
+        TestWriteI24(&guarded.raw[offset], (index == 0u) ? 3500 :
+                     ((index == 1u) ? 3000 : ((index == 2u) ? 12550 : 13000)));
+        TestWriteI24(&guarded.raw[offset + 3u], (index == 0u) ? 450 : 0);
+        TestWriteI24(&guarded.raw[offset + 6u], 10000);
+        ProtocolV2_WriteU16LE(&guarded.raw[offset + 9u],
+                              (index == 0u) ? 10000u :
+                              ((index == 1u || index == 3u) ? 450u : 8000u));
+        ProtocolV2_WriteU16LE(&guarded.raw[offset + 11u], 100u);
+        ProtocolV2_WriteU16LE(&guarded.raw[offset + 13u], (index == 0u) ? 6000u : 450u);
+        ProtocolV2_WriteU16LE(&guarded.raw[offset + 15u], 100u);
+        ProtocolV2_WriteU16LE(&guarded.raw[offset + 17u], 3000u);
+    }
+    ProtocolV2_WriteU16LE(&guarded.raw[length - 2u],
+                          ProtocolV2_CalculateCrc(guarded.raw, (uint16_t)(length - 2u)));
+    TEST_CHECK(length == 90u && guarded.raw[length - 2u] == 0x68u &&
+               guarded.raw[length - 1u] == 0x5Cu);
+    TestFeed(guarded.raw, length, 1u); TestTick();
+    TEST_CHECK(length == 90u && s_tx[0].data[1] == ROBOT_ARM_ACK_ACCEPTED);
+    TestCompleteCurrent();
+    TEST_CHECK(s_start_count[ROBOT_AXIS_X] == 3u && s_start_count[ROBOT_AXIS_Y] == 3u);
+    TestCompleteAxis(ROBOT_AXIS_X); TestCompleteAxis(ROBOT_AXIS_Y);
+    TEST_CHECK(s_start_count[ROBOT_AXIS_Y] == 4u && s_start_count[ROBOT_AXIS_X] == 3u);
+    {
+        uint8_t sensors[2] = {2u, 0u};
+        RobotArmSensor_UpdateSnapshot(sensors);
+    }
+    TestTick();
+    TEST_CHECK(s_start_count[ROBOT_AXIS_X] == 3u);
+    s_now_ms = 1u; TestTick();
+    TEST_CHECK(s_start_count[ROBOT_AXIS_X] == 4u && s_phase_start[ROBOT_AXIS_X] == 500u);
+    TestCompleteAxis(ROBOT_AXIS_X);
+    TEST_CHECK(s_start_count[ROBOT_AXIS_X] == 5u);
+    TestCompleteAxis(ROBOT_AXIS_X); TestTick();
+    TestBuildStatusPage3(raw2, 931u); TestFeed(raw2, PROTOCOL_V2_FRAME_SIZE, 1u);
+    TEST_CHECK(s_tx[s_tx_count - 1u].data[2] == ROBOT_ARM_CMD_PHASE_BATCH &&
+               ProtocolV2_ReadU16LE(&s_tx[s_tx_count - 1u].data[3]) == 930u &&
+               s_tx[s_tx_count - 1u].data[6] == ROBOT_ARM_EVENT_COMPLETED &&
+               s_tx[s_tx_count - 1u].data[7] == ROBOT_ARM_OK);
 
     return s_failure;
 }

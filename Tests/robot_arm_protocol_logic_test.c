@@ -26,6 +26,34 @@ static RobotMoveMotionMode_t s_last_motion_mode;
 static RobotArmPhase_t s_last_phase;
 static uint8_t s_phase_start_count;
 
+/**
+ * 为批量动作的定时等待路径提供宿主时钟，本测试不推进时间。
+ *
+ * @return 固定为 0 毫秒，避免测试依赖实际时钟。
+ */
+uint32_t millis(void) { return 0u; }
+
+/**
+ * 模拟 Phase 收尾时关闭指定轴驱动，不操作实际 STEP 硬件。
+ *
+ * @param axis 协议层要求停止的 X、Y 或 Z 轴。
+ */
+void RobotArmDriver_Stop(RobotAxisId_t axis) { (void)axis; }
+
+/**
+ * 模拟反向边界的 DIR 预设，供宿主测试连接当前协议实现。
+ *
+ * @param axis 需要在下一段运动前更换方向的机械轴。
+ * @param direction 下一段运动的方向，正负值分别对应两种 DIR 电平。
+ * @return 固定返回 1，表示测试夹具接受方向预设。
+ */
+uint8_t RobotArmDriver_PreparePhaseDirection(RobotAxisId_t axis, int8_t direction)
+{
+    (void)axis;
+    (void)direction;
+    return 1u;
+}
+
 /** 为无 C 运行库的测试可执行文件提供最小内存复制实现。 */
 void *memcpy(void *destination, const void *source, __SIZE_TYPE__ count)
 {
@@ -236,10 +264,12 @@ uint8_t RobotArm_IsBusy(void) { return s_busy; }
 void RobotArm_GetStatus(RobotArmStatus_t *status) { *status = s_status; }
 
 /**
- * 验证单轴 Home 的 V2 接收、ACK 与 page3 终态查询模型。
+ * 验证 V2 请求受理、Page 5 原 CMD/SEQ 核对及 Page 3 终态查询模型。
  *
- * MCU 不主动发送 0x71；测试必须确认请求 ACK 与最终结果读取分离，且 page3
- * 保留原请求 CMD/SEQ，供 Android 将终态关联回单轴 Home 请求。
+ * MCU 不主动发送 0x71；ACK 与最终结果读取分离。Page 5 对活动请求和已存终态
+ * 均返回原 CMD/SEQ，Page 3 则提供具体终态供 Android 匹配。
+ *
+ * @return 全部协议断言成立时返回 0，否则返回第一处失败的源码行号。
  */
 int main(void)
 {
@@ -250,6 +280,18 @@ int main(void)
     RobotArmProtocol_Init(TestTx);
     s_next_result = ROBOT_ARM_OK;
     s_status.arm_state = ROBOT_ARM_IDLE;
+
+    /* Page 5 在尚无已受理任务时不得伪造原 CMD/SEQ。 */
+    TestClearFrame(&request, ROBOT_ARM_CMD_STATUS, 0x501u);
+    request.data[0] = 5u;
+    RobotArmProtocol_HandleFrame(&request);
+    TEST_CHECK(s_tx[s_tx_count - 1u].cmd == ROBOT_ARM_CMD_STATUS_RSP);
+    TEST_CHECK(s_tx[s_tx_count - 1u].seq == 0x501u);
+    TEST_CHECK(s_tx[s_tx_count - 1u].data[0] == 5u &&
+               s_tx[s_tx_count - 1u].data[1] == 0u &&
+               s_tx[s_tx_count - 1u].data[2] == 0u &&
+               ProtocolV2_ReadU16LE(&s_tx[s_tx_count - 1u].data[3]) == 0u);
+    s_tx_count = 0u;
 
     /* 非法轴必须在调用执行层前被拒绝。 */
     TestClearFrame(&request, ROBOT_ARM_CMD_HOME_AXIS, 2u);
@@ -328,8 +370,23 @@ int main(void)
     TEST_CHECK(s_last_call == 5u && s_last_x == 1 && s_last_y == 2 && s_last_z == 3);
     TEST_CHECK(s_last_x_speed == 101u && s_last_y_speed == 202u && s_last_z_speed == 303u);
     TEST_CHECK(s_last_motion_mode == ROBOT_MOVE_MOTION_SEQUENTIAL);
+    /* ACK 与查询帧的 SEQ 不同；Page 5 必须返回原 0x34 的 CMD/SEQ。 */
+    TestClearFrame(&request, ROBOT_ARM_CMD_STATUS, 0x511u);
+    request.data[0] = 5u;
+    RobotArmProtocol_HandleFrame(&request);
+    TEST_CHECK(s_tx[s_tx_count - 1u].seq == 0x511u);
+    TEST_CHECK(s_tx[s_tx_count - 1u].data[1] == 1u &&
+               s_tx[s_tx_count - 1u].data[2] == ROBOT_ARM_CMD_MOVE_TO &&
+               ProtocolV2_ReadU16LE(&s_tx[s_tx_count - 1u].data[3]) == 0x311u);
     TestSetAsyncResult(ROBOT_MOVE_END_COMPLETED, ROBOT_ARM_OK);
     RobotArmProtocol_Task();
+    /* 终态已生成只提示查询 Page 3，不能被上位机误读成成功结果。 */
+    TestClearFrame(&request, ROBOT_ARM_CMD_STATUS, 0x512u);
+    request.data[0] = 5u;
+    RobotArmProtocol_HandleFrame(&request);
+    TEST_CHECK(s_tx[s_tx_count - 1u].data[1] == 2u &&
+               s_tx[s_tx_count - 1u].data[2] == ROBOT_ARM_CMD_MOVE_TO &&
+               ProtocolV2_ReadU16LE(&s_tx[s_tx_count - 1u].data[3]) == 0x311u);
 
     /* DATA[15]=1 只改变普通 MOVE_TO 的内部关节启动方式，CMD 和 ACK 生命周期不变。 */
     TestClearFrame(&request, ROBOT_ARM_CMD_MOVE_TO, 0x312u);
@@ -341,6 +398,13 @@ int main(void)
     RobotArmProtocol_HandleFrame(&request);
     TEST_CHECK(s_last_call == 5u);
     TEST_CHECK(s_last_motion_mode == ROBOT_MOVE_MOTION_XYZ_SYNC);
+    /* 新 0x34 已受理时，即使 Page 3 尚留旧终态，Page 5 也应优先报告新 SEQ。 */
+    TestClearFrame(&request, ROBOT_ARM_CMD_STATUS, 0x513u);
+    request.data[0] = 5u;
+    RobotArmProtocol_HandleFrame(&request);
+    TEST_CHECK(s_tx[s_tx_count - 1u].data[1] == 1u &&
+               s_tx[s_tx_count - 1u].data[2] == ROBOT_ARM_CMD_MOVE_TO &&
+               ProtocolV2_ReadU16LE(&s_tx[s_tx_count - 1u].data[3]) == 0x312u);
     TestSetAsyncResult(ROBOT_MOVE_END_COMPLETED, ROBOT_ARM_OK);
     RobotArmProtocol_Task();
 
@@ -385,6 +449,18 @@ int main(void)
     /* 执行层报告 Home 参数非法时，协议只返回拒绝 ACK，不生成 terminal。 */
     TestSetAsyncResult(ROBOT_MOVE_END_STOPPED, ROBOT_ARM_ERR_STOPPED);
     RobotArmProtocol_Task();
+    /* Page 5 的 02 仅表示失败终态可查，不能直接当作动作成功。 */
+    TestClearFrame(&request, ROBOT_ARM_CMD_STATUS, 0x514u);
+    request.data[0] = 5u;
+    RobotArmProtocol_HandleFrame(&request);
+    TEST_CHECK(s_tx[s_tx_count - 1u].data[1] == 2u &&
+               s_tx[s_tx_count - 1u].data[2] == ROBOT_ARM_CMD_HOME_AXIS &&
+               ProtocolV2_ReadU16LE(&s_tx[s_tx_count - 1u].data[3]) == 0x330u);
+    TestClearFrame(&request, ROBOT_ARM_CMD_STATUS, 0x515u);
+    request.data[0] = 3u;
+    RobotArmProtocol_HandleFrame(&request);
+    TEST_CHECK(s_tx[s_tx_count - 1u].data[6] == ROBOT_ARM_EVENT_HOME_FAILED &&
+               s_tx[s_tx_count - 1u].data[7] == ROBOT_ARM_ERR_STOPPED);
     s_next_result = ROBOT_ARM_ERR_CONFIG;
     TestClearFrame(&request, ROBOT_ARM_CMD_HOME_AXIS, 0x340u);
     request.data[0] = ROBOT_AXIS_Z;

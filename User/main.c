@@ -20,6 +20,7 @@
 #include "robot_arm.h"
 #include "protocol_v2.h"
 #include "robot_arm_protocol.h"
+#include "electrode_adc.h"
 
 #define MAIN_LOOP_PROCESS_LIMIT 8u
 #define MAIN_LOOP_RX_BYTE_LIMIT 64u
@@ -388,9 +389,8 @@ int main(void)
     ShiftRegister_Init();
     ShiftRegisterInput_Init();
     Motor_InitAll();
-    /* 新协议电机状态机统一管理 19 路单向和四路保留正反转电机的非阻塞任务。 */
+    /* 新协议电机状态机管理 19 路单向电机和五路正反转电机；MC 与搅拌 PWM 共用引脚。 */
     SingleMotor_Init();
-    ReversibleMotor_Init();
     last_single_motor_task_ms = millis();
 
     SPI_GPIO_Init();
@@ -398,6 +398,8 @@ int main(void)
     Timer2_Init();
     MAX31855_Init();
     MixerPwm_Init();
+    /* MC 第 5 路与搅拌 PWM 共用 PB0/PB1，必须先初始化 PWM，再初始化正反转状态机。 */
+    ReversibleMotor_Init();
     TIM4_10us_Init();
     stepdma_pb11_init(72000000);
     Stepper2_Init();
@@ -406,15 +408,17 @@ int main(void)
     RobotArm_Init();
     // PWM_PA0_PA1_PA11_Init();
     USART1_Init();
+    /* 串口重映射完成后释放 PB4/PB3 的 JTAG 功能，上电先将两个电极驱动置低。 */
+    (void)ElectrodeAdc_Init();
     ProtocolV2_Init();
     RobotArmProtocol_Init(task_protocol_v2_send);
     Protocol_InitTxDiagnostics();
     /* 输出启动时的初始 74HC595 状态。 */
-    ShiftRegister_WriteAll(HC595Data);
+    ShiftRegister_WriteAll(HC595Data); 
     while (1)
     {
         uint32_t loop_start_ms = millis();
-
+ 
         /* 串口1的485协议帧仅由中断入队，在主循环中统一解析。 */
         Main_DebugBeginStage(MAIN_STAGE_USART3);
         USART3_Process();

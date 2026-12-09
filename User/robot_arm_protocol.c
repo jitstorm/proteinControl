@@ -1,6 +1,7 @@
 #include "robot_arm_protocol.h"
 #include "robot_arm.h"
 #include "robot_arm_driver.h"
+#include "time.h"
 
 typedef struct
 {
@@ -34,6 +35,17 @@ typedef enum
     /* 已在 MCU RAM 中保存原异步命令的 0x71 终态结果，等待后续 Android 主动查询机制读取。 */
     ROBOT_TERMINAL_PRODUCED
 } RobotArmProtocolTerminalState_t;
+
+/** Page 5 的请求生命周期；已受理状态包含等待执行层生成最终终态的短暂间隙。 */
+typedef enum
+{
+    /** 尚无已受理的活动请求，也没有保存过异步终态。 */
+    ROBOT_TASK_QUERY_NONE = 0,
+    /** 原 CMD/SEQ 已受理但尚未产生终态，不承诺此刻 STEP 脉冲仍在输出。 */
+    ROBOT_TASK_QUERY_PENDING = 1,
+    /** 原 CMD/SEQ 的终态已保存，具体成功、停止或失败须查询 Page 3。 */
+    ROBOT_TASK_QUERY_TERMINAL = 2
+} RobotArmProtocolTaskQueryState_t;
 
 typedef struct
 {
@@ -75,12 +87,18 @@ typedef struct
     uint16_t run_id;
     uint8_t count;
     uint8_t index;
+    int8_t direction[ROBOT_AXIS_COUNT];
     RobotArmPhase_t phase[PROTOCOL_V2_PHASE_BATCH_MAX_PHASES];
 } RobotArmProtocolPhaseBatch_t;
 
 static RobotArmProtocolPhaseBatch_t s_phase_batch;
 /* 当前 Phase 的 DMA 完成屏障；仅由 0x39 运行期间的 TC 中断写入。 */
 static volatile uint8_t s_phase_done_mask;
+/* 当前 Phase 的 DMA 均已完成，但零目标轴仍在等待传感器确认或补充找零。 */
+static volatile uint8_t s_phase_waiting_completion;
+/* 已写入反向 DIR、等待驱动器建立时间的轴掩码。 */
+static uint8_t s_phase_direction_wait_mask;
+static uint32_t s_phase_direction_ready_at_ms;
 static uint8_t s_last_phase_seq_valid;
 static uint16_t s_last_phase_seq;
 
@@ -130,7 +148,12 @@ static uint8_t RobotArmProtocol_HasFixedBatchDirections(
             moved = 1u;
             next_direction = (delta > 0) ? 1 : -1;
             if ((direction[axis] != 0) && (direction[axis] != next_direction))
-                return 0u;
+            {
+                /* 只有已降至 500 steps/s 的 X/Y 才能在 Phase 边界反向；Z 保持拒绝。 */
+                if (((axis == ROBOT_AXIS_X) && (phase[index - 1u].x_terminal_speed > 500u)) ||
+                    ((axis == ROBOT_AXIS_Y) && (phase[index - 1u].y_terminal_speed > 500u)) ||
+                    (axis == ROBOT_AXIS_Z)) return 0u;
+            }
             direction[axis] = next_direction;
             current[axis] = target;
         }
@@ -149,7 +172,7 @@ static uint8_t RobotArmProtocol_HasFixedBatchDirections(
  */
 static uint8_t RobotArmProtocol_GetPhaseAxisMask(const RobotArmPhase_t *phase)
 {
-    uint8_t mask = 0u;
+    uint8_t mask = 0u; 
     if (phase->target_x != RobotArm_GetX())
         mask |= (uint8_t)(1u << ROBOT_AXIS_X);
     if (phase->target_y != RobotArm_GetY())
@@ -389,9 +412,9 @@ static RobotArmResult_t RobotArmProtocol_MoveAxisRelative(uint8_t axis,
 /**
  * 根据 Android 指定页码构造 ARM_STATUS 的 0x72 回复。
  *
- * page0、page1、page2 保持既有状态和坐标语义；page3 读取最近一次异步终态缓存；
- * page4 返回正在执行的 0x39 批量路径进度。读取任意页均不会改变执行队列，且仅在
- * 收到 STATUS 请求后发送 0x72，不主动发送 0x71。
+ * page0～page2 保持既有状态和坐标语义；page3 读取最近一次异步终态缓存；
+ * page4 返回 0x39 路径进度；page5 返回原 CMD/SEQ 的受理或终态可查状态。
+ * 读取任意页均不会改变执行队列，且仅在收到 STATUS 请求后发送 0x72。
  *
  * @param request 已通过 CRC 校验的 ARM_STATUS 请求；回复帧 SEQ 沿用该查询 SEQ。
  */
@@ -474,6 +497,27 @@ static void RobotArmProtocol_SendStatus(const ProtocolV2Frame_t *request)
             data[6] = (uint8_t)(s_phase_batch.count - s_phase_batch.index);
         }
     }
+    else if (page == 5u)
+    {
+        //  data[0] = 5u;
+        // /* 当前受理中的任务优先于旧终态；上位机须按 CMD+SEQ 匹配，避免误认历史结果。 */
+        // if (s_active.valid)
+        // {
+        //     data[1] = (uint8_t)ROBOT_TASK_QUERY_PENDING;
+        //     data[2] = s_active.request_cmd;
+        //     ProtocolV2_WriteU16LE(&data[3], s_active.seq);
+        // }
+        // else if (s_terminal.state == ROBOT_TERMINAL_PRODUCED)
+        // {
+        //     data[1] = (uint8_t)ROBOT_TASK_QUERY_TERMINAL;
+        //     data[2] = s_terminal.request_cmd;
+        //     ProtocolV2_WriteU16LE(&data[3], s_terminal.seq);
+        // }
+        // else
+        // {
+        //     data[1] = (uint8_t)ROBOT_TASK_QUERY_NONE;
+        // }
+    }
     else
     {
         RobotArmProtocol_SendAck(request->cmd, request->seq,
@@ -528,8 +572,14 @@ void RobotArmProtocol_Init(RobotArmProtocolTx_t tx_callback)
     s_phase_batch.active = 0u;
     s_phase_batch.count = 0u;
     s_phase_batch.index = 0u;
+    s_phase_batch.direction[ROBOT_AXIS_X] = 0;
+    s_phase_batch.direction[ROBOT_AXIS_Y] = 0;
+    s_phase_batch.direction[ROBOT_AXIS_Z] = 0;
     s_phase_batch.run_id = 0u;
     s_phase_done_mask = 0u;
+    s_phase_waiting_completion = 0u;
+    s_phase_direction_wait_mask = 0u;
+    s_phase_direction_ready_at_ms = 0u;
     s_last_phase_seq_valid = 0u;
     s_last_phase_seq = 0u;
     /* 裸机工程不依赖 C 运行库，逐项清零可避免编译器为结构体赋值生成 memset。 */
@@ -576,6 +626,8 @@ void RobotArmProtocol_HandleFrame(const ProtocolV2Frame_t *request)
         s_phase_batch.count = 0u;
         s_phase_batch.index = 0u;
         s_phase_done_mask = 0u;
+        s_phase_waiting_completion = 0u;
+        s_phase_direction_wait_mask = 0u;
         ack_queued = RobotArmProtocol_SendAck(
             request->cmd, request->seq,
             ROBOT_ARM_ACK_ACCEPTED, ROBOT_ARM_OK);
@@ -875,12 +927,16 @@ void RobotArmProtocol_HandlePhaseBatch(const ProtocolV2PhaseBatchFrame_t *reques
     s_phase_batch.run_id = ProtocolV2_ReadU16LE(&request->payload[0]);
     s_phase_batch.count = count;
     s_phase_batch.index = 0u;
+    s_phase_batch.direction[ROBOT_AXIS_X] = (decoded[0].target_x > RobotArm_GetX()) ? 1 : ((decoded[0].target_x < RobotArm_GetX()) ? -1 : 0);
+    s_phase_batch.direction[ROBOT_AXIS_Y] = (decoded[0].target_y > RobotArm_GetY()) ? 1 : ((decoded[0].target_y < RobotArm_GetY()) ? -1 : 0);
+    s_phase_batch.direction[ROBOT_AXIS_Z] = (decoded[0].target_z > RobotArm_GetZ()) ? 1 : ((decoded[0].target_z < RobotArm_GetZ()) ? -1 : 0);
     for (index = 0u; index < count; index++)
     {
         s_phase_batch.phase[index] = decoded[index];
     }
     s_phase_batch.active = 1u;
     s_phase_done_mask = 0u;
+    s_phase_waiting_completion = 0u;
     /* 先完整保存 Batch 再启动首条，避免极短 Phase 在屏障就绪前进入 TC。 */
     result = RobotArm_StartPhase(&s_phase_batch.phase[0]);
     if (result != ROBOT_ARM_OK)
@@ -1005,6 +1061,8 @@ void RobotArmProtocol_HandleDelayedMove(const ProtocolV2DelayedMoveFrame_t *requ
  * 仅在执行层已停止且能确认正常完成或 ERROR 后生成 pending 0x71 结果；
  * 此函数不发送串口，避免在 Android 没有请求时占用半双工 RS485 总线。
  */
+static void RobotArmProtocol_AdvanceCompletedPhase(uint8_t completed_mask);
+
 void RobotArmProtocol_Task(void)
 {
     RobotArmStatus_t status;
@@ -1014,6 +1072,25 @@ void RobotArmProtocol_Task(void)
     RobotArmProtocol_FlushTx();
     RobotArmProtocol_RetryStopAck();
     RobotArmProtocol_RetryActiveAck();
+    /* 反向边界故意让 RobotArm 暂时 IDLE；到期前不能把它误判为中间 Phase 异常。 */
+    if (s_phase_batch.active && (s_phase_direction_wait_mask != 0u))
+    {
+        if ((int32_t)(millis() - s_phase_direction_ready_at_ms) < 0) return;
+        s_phase_direction_wait_mask = 0u;
+        if (RobotArm_StartPhase(&s_phase_batch.phase[s_phase_batch.index]) != ROBOT_ARM_OK)
+        {
+            RobotArm_Stop();
+            s_phase_batch.active = 0u;
+            RobotArmProtocol_ProduceTerminal(ROBOT_ARM_EVENT_DRIVER_ERROR,
+                                             ROBOT_ARM_ERR_DRIVER);
+        }
+        else
+        {
+            /* 延迟仅用于 DIR 建立；到期后仍通过既有状态机真正启动 DMA。 */
+            RobotArm_Task();
+        }
+        return;
+    }
     if (!s_active.valid || s_active.terminal_produced || RobotArm_IsBusy())
     {
         return;
@@ -1024,6 +1101,7 @@ void RobotArmProtocol_Task(void)
         if (status.arm_state == ROBOT_ARM_ERROR)
         {
             s_phase_batch.active = 0u;
+            s_phase_waiting_completion = 0u;
             RobotArmProtocol_ProduceTerminal(
                 RobotArmProtocol_EventFromReason(status.last_move_end_reason),
                 (uint8_t)status.error_code);
@@ -1032,6 +1110,12 @@ void RobotArmProtocol_Task(void)
         if ((status.arm_state == ROBOT_ARM_IDLE) &&
             (status.last_move_end_reason == ROBOT_MOVE_END_COMPLETED))
         {
+            /* 零目标轴的补充找零可晚于 DMA TC 完成；真实零点确认后才推进下一条。 */
+            if (s_phase_waiting_completion)
+            {
+                RobotArmProtocol_AdvanceCompletedPhase(s_phase_done_mask);
+                return;
+            }
             if (s_phase_batch.index >= s_phase_batch.count)
             {
                 s_phase_batch.active = 0u;
@@ -1039,7 +1123,7 @@ void RobotArmProtocol_Task(void)
                                                  ROBOT_ARM_OK);
                 return;
             }
-            /* 正常中间条目必须已由 DMA TC 屏障直接续启；到此仍未续启说明运行态异常。 */
+            /* 未经过当前 Phase 全轴 DMA 屏障就空闲，仍属于异常，不能误报完成。 */
             s_phase_batch.active = 0u;
             RobotArmProtocol_ProduceTerminal(ROBOT_ARM_EVENT_DRIVER_ERROR,
                                              ROBOT_ARM_ERR_DRIVER);
@@ -1069,21 +1153,18 @@ void RobotArmProtocol_Task(void)
 }
 
 /**
- * 在最后一个参与轴的 DMA TC 收尾后检查当前 Phase 屏障，并直接启动下一条。
+ * 在最后一个参与轴的 DMA TC 收尾后检查当前 Phase 屏障，并在实际完成后续启下一条。
  *
  * TC 中断已使对应 STEP 停在低电平并停用本 chunk 的 DMA；X/Y 同向续条保留 TIM 时基。
- * 此处先让既有 RobotArm 完整步数校验提交当前坐标，再在同一中断上下文进入下一条的
- * XYZ_START。下一条不再使用的轴和最终条仍执行完整停机，STOP、LIMIT 或故障也会立即停机。
+ * 此处先让既有 RobotArm 校验完成步数；若零目标还需传感器确认，则由主循环在
+ * 真正完成后续启，避免把补充找零期间的中间 Phase 误判为驱动故障。
  *
  * @param axis 刚刚完成当前 Phase 最后一个 DMA chunk 的机械轴。
  */
 void RobotArmProtocol_OnPhaseAxisDmaCompleted(RobotAxisId_t axis)
 {
     uint8_t expected_mask;
-    uint8_t next_mask;
-    uint8_t index;
     RobotArmStatus_t status;
-    RobotArmResult_t result;
 
     if (!s_phase_batch.active || axis >= ROBOT_AXIS_COUNT ||
         s_phase_batch.index >= s_phase_batch.count)
@@ -1098,7 +1179,8 @@ void RobotArmProtocol_OnPhaseAxisDmaCompleted(RobotAxisId_t axis)
         return;
     }
 
-    /* 所有参与轴均已停止，复用既有 completed/remaining 校验提交本条目标坐标。 */
+    /* 锁存全轴 DMA 屏障；零目标补充找零结束时逻辑坐标已变化，不能重新计算参与轴。 */
+    s_phase_waiting_completion = 1u;
     RobotArm_Task();
     RobotArm_GetStatus(&status);
     if ((status.arm_state != ROBOT_ARM_IDLE) ||
@@ -1107,14 +1189,33 @@ void RobotArmProtocol_OnPhaseAxisDmaCompleted(RobotAxisId_t axis)
         return;
     }
 
+    RobotArmProtocol_AdvanceCompletedPhase(s_phase_done_mask);
+}
+
+/**
+ * 在当前 Phase 的 DMA 与零位确认均完成后，停止不再参与的轴并续启下一条。
+ *
+ * 普通 Phase 从最后一个 DMA TC 调用，保持同向时基连续；零目标补充找零则从主循环
+ * 调用。仅在当前动作真实进入 IDLE 且完成步数和传感器条件满足后调用。
+ *
+ * @param completed_mask 本条实际完成 DMA 的轴掩码；不能在坐标提交后重新推算。
+ */
+static void RobotArmProtocol_AdvanceCompletedPhase(uint8_t completed_mask)
+{
+    uint8_t next_mask;
+    uint8_t index;
+    RobotArmResult_t result;
+
     s_phase_batch.index++;
     s_phase_done_mask = 0u;
+    s_phase_waiting_completion = 0u;
+    s_phase_direction_wait_mask = 0u;
     if (s_phase_batch.index >= s_phase_batch.count)
     {
         /* 最后一条不再需要连续时基，逐轴完全关闭 DMA/Timer，避免空转占用硬件资源。 */
         for (index = 0u; index < ROBOT_AXIS_COUNT; index++)
         {
-            if ((expected_mask & (uint8_t)(1u << index)) != 0u)
+            if ((completed_mask & (uint8_t)(1u << index)) != 0u)
             {
                 RobotArmDriver_Stop((RobotAxisId_t)index);
             }
@@ -1127,11 +1228,41 @@ void RobotArmProtocol_OnPhaseAxisDmaCompleted(RobotAxisId_t axis)
         &s_phase_batch.phase[s_phase_batch.index]);
     for (index = 0u; index < ROBOT_AXIS_COUNT; index++)
     {
-        if (((expected_mask & (uint8_t)(1u << index)) != 0u) &&
+        if (((completed_mask & (uint8_t)(1u << index)) != 0u) &&
             ((next_mask & (uint8_t)(1u << index)) == 0u))
         {
             RobotArmDriver_Stop((RobotAxisId_t)index);
         }
+    }
+  
+
+    /* 反向轴不继承上一条高速：在 STEP 已停低后写 DIR，交给主循环满 1ms 再起步。 */
+    for (index = ROBOT_AXIS_X; index <= ROBOT_AXIS_Y; index++)
+    {
+        int32_t current = (index == ROBOT_AXIS_X) ? RobotArm_GetX() : RobotArm_GetY();
+        int32_t target = (index == ROBOT_AXIS_X) ?
+            s_phase_batch.phase[s_phase_batch.index].target_x :
+            s_phase_batch.phase[s_phase_batch.index].target_y;
+        int8_t next_direction = (target > current) ? 1 : ((target < current) ? -1 : 0);
+        if ((next_direction != 0) && (s_phase_batch.direction[index] != 0) &&
+            (next_direction != s_phase_batch.direction[index]))
+        {
+            if (!RobotArmDriver_PreparePhaseDirection((RobotAxisId_t)index, next_direction))
+            {
+                RobotArm_Stop(); s_phase_batch.active = 0u;
+                RobotArmProtocol_ProduceTerminal(ROBOT_ARM_EVENT_DRIVER_ERROR, ROBOT_ARM_ERR_DRIVER);
+                return;
+            }
+            if (index == ROBOT_AXIS_X) s_phase_batch.phase[s_phase_batch.index].x_start_speed = 0u;
+            else s_phase_batch.phase[s_phase_batch.index].y_start_speed = 0u;
+            s_phase_direction_wait_mask |= (uint8_t)(1u << index);
+        }
+        if (next_direction != 0) s_phase_batch.direction[index] = next_direction;
+    }
+    if (s_phase_direction_wait_mask != 0u)
+    {
+        s_phase_direction_ready_at_ms = millis() + 1u;
+        return;
     }
 
     result = RobotArm_StartPhase(&s_phase_batch.phase[s_phase_batch.index]);

@@ -17,12 +17,14 @@
 #include "mixer_pwm.h"
 #include "time.h"
 #include "robot_arm.h"
+#include "electrode_adc.h"
 
 #define PROTOCOL_MAX_SIZE (SHIFT_REGISTER_COUNT + 3)
 #define PROTOCOL_HEADER 0xAA
 #define PROTOCOL_TAIL 0x55
 #define FRAME_SIZE 10
 #define PROTOCOL_COMMAND_QUEUE_SIZE 4
+#define PROTOCOL_CMD_READ_ELECTRODE 0x22u
 /* 步进方向使用 U86 对应�?595[1] 后四位，避免占用单向电机所在的 595[2]�?*/
 #define STEP_DIR_X_595_BIT 4u
 #define STEP_DIR_Y_595_BIT 5u
@@ -425,7 +427,6 @@ static void Protocol_QueueCommand(uint8_t cmd, uint8_t *data)
 
     if (protocol_command_count >= PROTOCOL_COMMAND_QUEUE_SIZE)
     {
-        /* ?????????????????????????? */
         dbg_cmd_queue_overflow++;
         return;
     }
@@ -626,6 +627,7 @@ void send_motor16_timeout_event(uint8_t motor_id, uint8_t direction)
 #define SINGLE_MOTOR_RESULT_INVALID_SENSOR 0x03u
 #define SINGLE_MOTOR_RESULT_INVALID_TIME 0x04u
 #define SINGLE_MOTOR_RESULT_UNSUPPORTED 0x05u
+#define SINGLE_MOTOR_RESULT_BUSY 0x06u
 
 static void Protocol_SendSingleMotorResult(uint8_t cmd, uint8_t result,
                                            uint8_t motor_id)
@@ -769,6 +771,29 @@ static uint8_t Protocol_GetReversibleMotorStateForResponse(ReversibleMotorState 
     return (uint8_t)state;
 }
 
+
+/**
+ * 执行一次电极测量，再通过 USART1 返回一帧 V1 查询结果。
+ *
+ * DATA1 为测量状态，DATA2～DATA3 为正向 PA2 电压，DATA4～DATA5 为反向 PA2 电压，
+ * 两路均为小端 uint16，单位为 mV。DATA6 保留为零。
+ * 回复在测量结束后发送，失败时两个电压字段均为零且无效。
+ *
+ * @param cmd 已校验的电极测量命令字，用于回包匹配。
+ */
+static void Protocol_SendElectrodeMeasurement(uint8_t cmd)
+{
+    uint8_t response[6] = {0u};
+    uint16_t forward_mv = 0u;
+    uint16_t reverse_mv = 0u;
+
+    response[0] = (uint8_t)ElectrodeAdc_Measure(&forward_mv, &reverse_mv);
+    response[1] = (uint8_t)forward_mv;
+    response[2] = (uint8_t)(forward_mv >> 8);
+    response[3] = (uint8_t)reverse_mv;
+    response[4] = (uint8_t)(reverse_mv >> 8);
+    send_frame(cmd, response);
+}
 
 /**
  * 分发一帧已完成校验的串口命令。
@@ -936,6 +961,18 @@ void handle_command(uint8_t cmd, uint8_t *data)
         }
 
         /* �Ϸ��ط�����ģ�������������ٶ����ֹʱ�䣻speed=0 ����������ȫֹͣ�� */
+        /* 0x09 与 MC 共用 PB0/PB1；若刚从 PC5 反转停机，须等待 20 ms 才能输出 PWM。 */
+        if (!ReversibleMotor_PrepareMixerPwm() && mixer_speed != 0u)
+        {
+            data[0] = 0u;
+            data[1] = 0u;
+            data[2] = 0u;
+            data[3] = 0u;
+            data[4] = MixerPwm_IsRunning();
+            data[5] = SINGLE_MOTOR_RESULT_BUSY;
+            send_frame(cmd, data);
+            break;
+        }
         (void)MixerPwm_StartTimed(mixer_speed, timeout_100ms);
         if (mixer_speed == 0u)
         {
@@ -968,6 +1005,7 @@ void handle_command(uint8_t cmd, uint8_t *data)
             break;
         }
         duration_ms = (uint32_t)data[2] * 100u;
+        
         if (duration_ms == 0u)
         {
             Protocol_SendReversibleMotorResult(cmd, SINGLE_MOTOR_RESULT_INVALID_TIME, data[0]);
@@ -1013,12 +1051,13 @@ void handle_command(uint8_t cmd, uint8_t *data)
             Protocol_SendReversibleMotorResult(cmd, SINGLE_MOTOR_RESULT_INVALID_ACTION, 0u);
             break;
         }
-        /* D0..D3 �ֱ𷵻���·��������ת���״̬��D4/D5 �̶�����Ϊ�㡣 */
         data[0] = Protocol_GetReversibleMotorStateForResponse(g_reversible_motors[0].state);
         data[1] = Protocol_GetReversibleMotorStateForResponse(g_reversible_motors[1].state);
         data[2] = Protocol_GetReversibleMotorStateForResponse(g_reversible_motors[2].state);
         data[3] = Protocol_GetReversibleMotorStateForResponse(g_reversible_motors[3].state);
-        data[4] = 0u;
+        /* 0x09 调速正转也占用 MC，第 5 路查询须反映实际 PB0 PWM 输出。 */
+        data[4] = MixerPwm_IsRunning() ? (uint8_t)REV_MOTOR_FORWARD :
+                  Protocol_GetReversibleMotorStateForResponse(g_reversible_motors[4].state);
         data[5] = 0u;
         send_frame(cmd, data);
         break;
@@ -1056,11 +1095,13 @@ void handle_command(uint8_t cmd, uint8_t *data)
         }
         break;
     case 0x0D:
+        /* 0x0D 只查询 0x09 调速任务；MC 固定全速正转不应冒充调速速度。 */
         /* 0x0D �ǽ��� PWM ��ѯ�����󲻺��������ظ�ʹ�ù̶����ֽ�״̬���֡� */
         if (!Protocol_IsAllZero(data, 0u))
         {
             data[0] = MixerPwm_IsRunning();
-            mixer_speed = MixerPwm_GetSpeed();
+            mixer_speed = (g_reversible_motors[4].state == REV_MOTOR_FORWARD) ?
+                          0u : MixerPwm_GetSpeed();
             timeout_100ms = MixerPwm_GetRemaining100ms();
             data[1] = (uint8_t)(mixer_speed & 0xFFu);
             data[2] = (uint8_t)(mixer_speed >> 8);
@@ -1072,7 +1113,8 @@ void handle_command(uint8_t cmd, uint8_t *data)
             break;
         }
         data[0] = MixerPwm_IsRunning();
-        mixer_speed = MixerPwm_GetSpeed();
+        mixer_speed = (g_reversible_motors[4].state == REV_MOTOR_FORWARD) ?
+                      0u : MixerPwm_GetSpeed();
         timeout_100ms = MixerPwm_GetRemaining100ms();
         data[1] = (uint8_t)(mixer_speed & 0xFFu);
         data[2] = (uint8_t)(mixer_speed >> 8);
@@ -1145,6 +1187,9 @@ void handle_command(uint8_t cmd, uint8_t *data)
         break;
     case 0x21:
         send_temperature_frame(cmd);
+        break;
+    case PROTOCOL_CMD_READ_ELECTRODE:
+        Protocol_SendElectrodeMeasurement(cmd);
         break;
     default:
         /* 未知命令没有电机编号，D1 保持为零�?*/

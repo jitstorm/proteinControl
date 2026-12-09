@@ -38,7 +38,7 @@ void RobotArmSensor_UpdateSnapshot(const uint8_t *sensor_data)
     {
         s_robot_arm_sensor_snapshot[index] = sensor_data[index];
     }
-    dbg_hc165_input_bitmap = (uint16_t)sensor_data[0] |
+    dbg_hc165_input_bitmap = (uint16_t)sensor_data[0] |  
                             ((uint16_t)sensor_data[1] << 8);
     s_robot_arm_sensor_ready = 1u;
     /* 新快照一到达即检查运行轴，不能等待下一轮 RobotArm_Task 才停止压限位。 */

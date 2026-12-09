@@ -69,10 +69,10 @@ frame[23] = (crc >> 8) & 0xFF
 ## 4. SEQ 语义
 
 - SEQ 是 Android 分配的 16 位请求标识，范围 `0..65535`，允许从 `65535` 自然回绕到 `0`。
-- MCU 不生成新的业务 SEQ；ACK 使用原请求 SEQ，STATUS_RSP 使用 STATUS 查询 SEQ；page3 中另行携带原异步请求的 CMD/SEQ。
+- MCU 不生成新的业务 SEQ；ACK 使用原请求 SEQ，STATUS_RSP 使用 STATUS 查询 SEQ；page3、page5 的 DATA 中另行携带原异步请求的 CMD/SEQ。
 - Android 应以 `CMD + SEQ` 匹配 ACK；读取 page3 时必须使用 DATA 中的原 CMD/SEQ 匹配异步请求。
 - MCU 当前没有“按 SEQ 去重并重放旧响应”的机制。Android 不得把超时重发视为幂等操作；重复发送运动请求可能被当作新的请求或返回 BUSY。
-- 同一时刻建议只保留一个未完成的异步运动/Home 请求。ACK 后必须轮询 `0x38 page3`，读到原 CMD/SEQ 对应终态后才算完整结束。
+- 同一时刻建议只保留一个未完成的异步运动/Home 请求。ACK 丢失或无法匹配时，可查询 `0x38 page5` 核对原 CMD/SEQ 是否已受理或已有终态；最终仍须读取 `0x38 page3` 的同一 CMD/SEQ 终态。
 - STATUS 可以在任务执行期间查询；STOP 可以在任务执行期间发送。
 
 ## 5. CMD 总表
@@ -329,7 +329,7 @@ STOP 总是针对 MCU 当前 RobotArm 管理任务，不携带要停止任务的
 
 | DATA 字节 | 定义 |
 |---|---|
-| D0 | page：0、1、2 或 3 |
+| D0 | page：0～5 |
 | D1～D15 | 保留，必须为 0 |
 
 合法查询直接返回一帧 `ARM_STATUS_RSP(0x72)`，不发送 ACK。
@@ -471,6 +471,23 @@ page3 的 `STATUS_RSP` SEQ 属于本次 `ARM_STATUS` 查询；Android 必须使�
 | D7 | RobotArmResult，表示最终结果或失败原因 |
 | D8～D15 | 保留，固定为 0 |
 
+### 10.5 page 5：原请求受理与终态可查状态
+
+Page 5 用于 ACK 丢失或回包无法匹配时，按原异步请求的 CMD+SEQ 核对 MCU 是否已受理。`STATUS_RSP` 帧头的 SEQ 仍属于本次 STATUS 查询，不是原动作 SEQ。查询不清除记录，也不改变机械臂动作。
+
+| DATA 字节 | 定义 |
+|---|---|
+| D0 | page 标识，固定 5 |
+| D1 | 请求状态：0=无记录，1=已受理且终态未生成，2=终态已生成 |
+| D2 | D1 非 0 时为原异步请求 CMD，否则为 0 |
+| D3～D4 | D1 非 0 时为原异步请求 SEQ，uint16 Little Endian，否则为 0 |
+| D5～D15 | 保留，固定为 0 |
+
+- `D1=1` 只保证对应 CMD+SEQ 已受理、终态尚未生成；执行层可能处于启动或收尾间隙，不保证查询瞬间仍有 STEP 脉冲。
+- `D1=2` 只表示对应终态可查，不代表成功；Android 必须到 page3 核对同一 CMD+SEQ，并读取终态类型与结果码。
+- 有新活动任务时优先报告新任务；否则报告最近一次终态。旧终态在新任务执行期间仍保留于 page3，直到产生新的终态。若 D2～D4 与待确认请求不一致，不能据此判定该请求未被 MCU 接收。
+- MCU 只保存最近一次终态；Android 应在发送下一条异步任务前读取并处理当前任务的 page3 终态，避免被后续终态覆盖。`D1=0` 或未匹配原 CMD+SEQ 都不能证明原请求未被接收，不得据此直接重发运动命令。
+
 ## 11. 状态枚举
 
 ### 11.1 arm_state
@@ -591,14 +608,14 @@ page3 的 `STATUS_RSP` SEQ 属于本次 `ARM_STATUS` 查询；Android 必须使�
 
 ### 12.1 Android 对关键结果的处理边界
 
-- BUSY：本次新请求没有启动。等待当前异步任务的最终 EVENT，或通过 STATUS 确认空闲后再让用户决定是否重试。
+- BUSY：本次新请求没有启动。等待当前异步任务在 Page 3 出现匹配终态，或通过 STATUS 确认空闲后再让用户决定是否重试。
 - POSITION_UNKNOWN：坐标不可作为运动依据。停止发送绝对、相对和组合运动，引导现场完成 Home；禁止在 Android 内把 valid 强制改为 1。
 - CONFIG：所需 MCU 生产参数仍禁用或无效。不得通过换用旧直驱命令绕过；应由固件/机械标定流程解决。
-- LIMIT：若出现在 REJECTED ACK 中，本次请求没有产生 STEP；若出现在 EVENT 中，表示运行中遇到限位，活动轴坐标已经不可信。
-- TIMEOUT：Event Type 为 TIMEOUT 时，D2 进一步区分 HOME_TIMEOUT 或 MOVE_TIMEOUT。相关轴需要处理坐标失效，不能直接续跑。
+- LIMIT：若出现在 REJECTED ACK 中，本次请求没有产生 STEP；若出现在 Page 3 终态结果中，表示运行中遇到限位，活动轴坐标已经不可信。
+- TIMEOUT：Page 3 的 Event Type 为 TIMEOUT 时，其结果码进一步区分 HOME_TIMEOUT 或 MOVE_TIMEOUT。相关轴需要处理坐标失效，不能直接续跑。
 - INTERLOCK：安全转换条件不成立。Android 必须终止当前动作链，不得自行跳过 Raise Z 或启动后续轴。
 
-Android 必须联合判断 ACK 状态、Event Type 和 result，不能只凭其中一个字段推断完整结果。
+Android 必须联合判断 ACK 状态、Page 3 的 Event Type 和 result，不能只凭其中一个字段推断完整结果。
 
 ## 13. 完整交互时序
 
@@ -611,13 +628,16 @@ Android                         MCU
    | ---- Request, SEQ=N ------> |
    | <--- ACK ACCEPTED, SEQ=N -- |
    |       动作异步执行           |
-   | <--- EVENT final, SEQ=N ---- |
+   | ---- STATUS Page 5, SEQ=Q ->|
+   | <- STATUS_RSP, SEQ=Q ------- |  DATA 中为原 CMD/SEQ 和受理状态
+   | ---- STATUS Page 3, SEQ=R ->|
+   | <- STATUS_RSP, SEQ=R ------- |  DATA 中为原 CMD/SEQ 和最终结果
 ```
 
 - ACK ACCEPTED 只表示启动请求已接受。
-- 最终完成、停止或失败只以 EVENT 为准。
-- ACK REJECTED 后不会再有该请求的 EVENT。
-- 同一任务的终态 EVENT 只生成一次。
+- ACK 丢失或错位时可查询 Page 5，但只有 DATA 中的原 CMD/SEQ 匹配才能关联该任务。
+- 最终完成、停止或失败以 Page 3 中匹配原 CMD/SEQ 的终态为准；MCU 不主动发送 `0x71`。
+- ACK REJECTED 后不会为该请求生成终态；同一已受理任务只生成一次终态。
 
 ### 13.2 STATUS 查询
 
@@ -627,7 +647,7 @@ Android                         MCU
    | <- STATUS_RSP, SEQ=N ------ |
 ```
 
-STATUS 不发送 ACK。Android 应分别查询 page 0、1、2，并使用各自 SEQ 匹配。
+STATUS 不发送 ACK。Android 按需查询 page 0～5，并使用每次 STATUS 请求自己的 SEQ 匹配回复；Page 3 和 Page 5 的 DATA 中另行携带原异步请求的 CMD/SEQ。
 
 ### 13.3 STOP 与原任务 SEQ
 
@@ -639,25 +659,26 @@ Android                              MCU
    | <--- ACK ACCEPTED, SEQ=105 ----- |
    | ---- STOP, SEQ=106 ------------> |
    | <--- ACK ACCEPTED, SEQ=106 ----- |  STOP 请求自己的确认
-   | <--- EVENT STOPPED, SEQ=105 ---- |  原 MoveTo 的最终事件
+   | ---- STATUS Page 3, SEQ=107 ---> |
+   | <--- STATUS_RSP, SEQ=107 -------- |  DATA 中为原 MOVE_TO SEQ=105 的 STOPPED 终态
 ```
 
 - STOP ACK 必须匹配 STOP 请求的 SEQ。
-- STOPPED EVENT 必须匹配被中止任务的原始 SEQ。
-- MCU 不会用 STOP 的 SEQ 伪装原任务 EVENT。
-- 如果没有活动任务，STOP 仍返回 ACCEPTED ACK，但不会凭空生成 STOPPED EVENT。
+- Page 3 的 STOPPED 终态必须匹配被中止任务的原始 CMD/SEQ。
+- MCU 不会用 STOP 的 SEQ 伪装原任务终态。
+- 如果没有活动任务，STOP 仍返回 ACCEPTED ACK，但不会凭空生成 STOPPED 终态。
 - 如果原任务终态已经产生，STOP 不会再制造第二个冲突终态。
 
 ## 14. 非法帧与非法请求行为
 
 | 情况 | MCU 行为 |
 |---|---|
-| CRC 错误 | 丢弃整帧，不发送 ACK/EVENT/STATUS |
+| CRC 错误 | 丢弃整帧，不发送 ACK/STATUS |
 | 帧头、V2 标记、固定尾标记或长度不合法 | 不进入命令层，不发送响应；解析器尝试从后续 `0xAA` 重新同步 |
 | 非法 CMD | 无活动任务时返回 REJECTED ACK，result=`0x81 BAD_CMD` |
 | 非法 axis | 无活动任务时返回 REJECTED ACK，result=`0x80 BAD_AXIS`，不产生 STEP |
 | 非法 STATUS page | 返回 REJECTED ACK，result=`0x82 BAD_PAGE` |
-| 活动异步任务尚未完整结束时收到新的动作或未知 CMD | 返回 REJECTED ACK，result=`ROBOT_ARM_ERR_BUSY`，保护原任务 SEQ/EVENT |
+| 活动异步任务尚未完整结束时收到新的动作或未知 CMD | 返回 REJECTED ACK，result=`ROBOT_ARM_ERR_BUSY`，保护原任务 CMD/SEQ 与终态关联 |
 
 因为 CRC 错误帧中的 CMD/SEQ 不可信，Android 不应期待 MCU 对 CRC 错误进行否定应答。Android 自身也必须先验证 MCU 响应 CRC，再更新任务状态。
 

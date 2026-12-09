@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RobotArm 串口日志解析</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, "Microsoft YaHei", sans-serif; background: #0d1320; color: #e6edf7; }
+    * { box-sizing: border-box; }
+    body { max-width: 1500px; margin: auto; padding: 28px; }
+    h1 { margin: 0 0 8px; font-size: 26px; }
+    h2 { margin: 0 0 14px; font-size: 17px; }
+    p { color: #9fb0c8; line-height: 1.6; }
+    .panel { border: 1px solid #2b3950; background: #151f30; border-radius: 12px; padding: 18px; margin: 16px 0; }
+    textarea { width: 100%; min-height: 220px; padding: 14px; resize: vertical; border: 1px solid #3b4d68; border-radius: 8px; color: #e6edf7; background: #0a111e; font: 13px/1.5 Consolas, monospace; }
+    button, .file { display: inline-flex; align-items: center; gap: 6px; background: #3576e6; border: 0; color: white; padding: 10px 15px; border-radius: 7px; font-weight: 600; cursor: pointer; }
+    button.secondary, .file { background: #29394f; }
+    .actions { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 12px; }
+    .file input { display: none; }
+    select, input[type="time"] { padding: 7px 10px; border: 1px solid #587093; border-radius: 6px; background: #1c2a40; color: #e6edf7; }
+    .filters { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 8px 0 14px; }
+    .filters label { display: grid; gap: 5px; color: #a6b8d2; font-size: 12px; }
+    .filters button { padding: 8px 12px; }
+    .filter-count { margin: 0 0 10px; color: #a6b8d2; font-size: 12px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+    .card { background: #1c2a40; border: 1px solid transparent; border-radius: 9px; padding: 14px; min-height: 82px; }
+    .card.tone-failure { background: #3a2029; border-color: #9b4953; }
+    .card.tone-success { background: #173b33; border-color: #337d68; }
+    .card.tone-pending { background: #3c321e; border-color: #9a7935; }
+    .card strong { display: block; font-size: 20px; margin-top: 6px; overflow-wrap: anywhere; }
+    .card span { color: #a6b8d2; font-size: 12px; }
+    .hint { color: #a6b8d2; font-size: 13px; }
+    .bad { color: #ff9d96; }
+    .ok { color: #8bdbb3; }
+    .muted { color: #a9b8cc; }
+    .scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; min-width: 1000px; }
+    th, td { padding: 10px; text-align: left; border-bottom: 1px solid #2b3950; vertical-align: top; }
+    tr.tone-failure { background: #39212b; }
+    tr.tone-success { background: #17372f; }
+    tr.tone-pending { background: #332c20; }
+    tr.tone-failure td { border-bottom-color: #70404a; }
+    tr.tone-success td { border-bottom-color: #325f53; }
+    tr.tone-pending td { border-bottom-color: #65502d; }
+    tr.tone-failure td:nth-child(4), tr.tone-failure td:nth-child(5) { color: #ffd1cc; }
+    tr.tone-success td:nth-child(4) { color: #b6f0d2; }
+    th { color: #9fb0c8; font-size: 12px; }
+    td { font-size: 13px; line-height: 1.5; }
+    td:first-child { min-width: 105px; white-space: nowrap; }
+    td:nth-child(2) { min-width: 85px; }
+    td:nth-child(3) { min-width: 120px; }
+    td:nth-child(4) { min-width: 240px; }
+    td:nth-child(5) { min-width: 420px; color: #b6c8df; }
+    .tag { display: inline-block; margin: 0 6px 5px 0; padding: 2px 7px; border-radius: 5px; font-size: 12px; font-weight: 700; white-space: nowrap; border: 1px solid #58667c; background: #29384c; color: #d4e2f4; }
+    .tag.failure { border-color: #c65f68; background: #71303a; color: #ffe2dc; }
+    .tag.success { border-color: #4eae86; background: #1e5b48; color: #c9f8de; }
+    .tag.pending { border-color: #c39b49; background: #5a431f; color: #ffe2a5; }
+    .status-tags { display: block; margin-bottom: 3px; }
+    code { font-family: Consolas, monospace; overflow-wrap: anywhere; }
+    details { margin-top: 5px; }
+    summary { cursor: pointer; color: #90b9ff; }
+    .notice { border-left: 3px solid #f5c76a; padding-left: 12px; }
+  </style>
+</head>
+<body>
+  <h1>RobotArm 串口日志解析</h1>
+  <p>粘贴 Android 日志中的 <code>[mcu] &gt;&gt;</code> / <code>&lt;&lt;</code> 行，或打开本地 .txt 日志。分析在浏览器本地完成，不连接 MCU。</p>
+  <section class="panel">
+    <h2>日志输入</h2>
+    <textarea id="input" spellcheck="false" placeholder="[11:34:09] [mcu] >> AAFE...&#10;[11:34:09] [mcu] << AAFE..."></textarea>
+    <div class="actions">
+      <button id="analyze">解析日志</button>
+      <label class="file">打开 .txt / .log<input id="file" type="file" accept=".txt,.log,text/plain"></label>
+      <button id="clear" class="secondary">清空</button>
+    </div>
+  </section>
+  <section class="panel">
+    <h2>结果概览</h2>
+    <div id="cards" class="cards"></div>
+    <p id="snapshotNote" class="notice">尚未解析日志。</p>
+  </section>
+  <section class="panel">
+    <h2>动作请求跟踪</h2>
+    <p class="hint">按原命令和 SEQ 关联请求、ACK、page3/page5；没有相关回复时只显示“未见”，不判定 MCU 没收到。</p>
+    <div id="tasks" class="scroll"></div>
+  </section>
+  <section class="panel">
+    <h2>错误与异常</h2>
+    <div id="issues" class="scroll"></div>
+  </section>
+  <section class="panel">
+    <h2>逐帧解释</h2>
+    <div class="filters">
+      <label>结果分类
+        <select id="rowFilter">
+          <option value="all">全部记录</option>
+          <option value="failure">失败 / 错误</option>
+          <option value="success">成功 / 正常</option>
+          <option value="pending">待确认</option>
+          <option value="neutral">其他记录</option>
+        </select>
+      </label>
+      <label>CMD
+        <select id="cmdFilter"><option value="all">全部 CMD</option></select>
+      </label>
+      <label>开始时间
+        <input id="timeStart" type="time" step="1" aria-label="开始时间，含">
+      </label>
+      <label>结束时间
+        <input id="timeEnd" type="time" step="1" aria-label="结束时间，含">
+      </label>
+      <label>错误码 / 结果码
+        <select id="errorFilter"><option value="all">全部代码</option></select>
+      </label>
+      <label>状态
+        <select id="statusFilter"><option value="all">全部状态</option></select>
+      </label>
+      <button id="resetFilters" type="button" class="secondary">清除筛选</button>
+    </div>
+    <p id="filterCount" class="filter-count">显示 0 / 0 条</p>
+    <div id="rows" class="scroll"></div>
+  </section>
+  <script src="robotarm_log_decoder.js"></script>
+  <script>
+    "use strict";
+    const input = document.getElementById("input");
+    let currentRows = [];
+
+    /**
+     * 创建纯文本 DOM 节点，防止粘贴的日志内容被当成 HTML 执行。
+     * @param {string} tag 要创建的 HTML 标签名。
+     * @param {string} content 只作为文本写入的内容。
+     * @param {string} className 可选的显示样式。
+     * @return {HTMLElement} 新创建的 DOM 节点。
+     */
+    function element(tag, content, className) {
+      const node = document.createElement(tag);
+      node.textContent = String(content);
+      if (className) node.className = className;
+      return node;
+    }
+
+    /**
+     * 按协议完成语义决定整行颜色；ACK 受理和终态可查仍属于待确认。
+     * @param {object} row 已完成校验和字段解析的单条日志。
+     * @return {string} failure、success、pending 或 neutral。
+     */
+    function rowTone(row) {
+      if (!row.valid || row.severity === "bad") return "failure";
+      if (row.kind === "ack") return row.requestCmd === 0x37 ? "success" : "pending";
+      if (row.kind === "event") return "success";
+      if (row.kind === "v1" && row.cmd === 0x06 && row.resultCode === 0) return "success";
+      if (row.kind !== "status") return "neutral";
+      if (row.page === 0) return row.state === 1 || row.state === 2 ? "pending" : row.state === 0 ? "success" : "neutral";
+      if (row.page === 3) return row.terminalValid ? "success" : "pending";
+      if (row.page === 4) return row.active ? "pending" : "neutral";
+      if (row.page === 5) return row.queryState > 0 ? "pending" : "neutral";
+      return "neutral";
+    }
+
+    /**
+     * 为终态、错误码及状态枚举创建文字标记，避免仅凭背景颜色区分结果。
+     * @param {string} label 标记上显示的状态和值。
+     * @param {string} tone 协议语义对应的成功、失败或待确认色。
+     * @return {HTMLElement} 带文字和颜色的状态标记。
+     */
+    function tag(label, tone) { return element("span", label, `tag ${tone}`); }
+
+    /**
+     * 提取值得单独着色的协议状态值，不把 CRC 正确或 ACK 的 OK 当成动作完成。
+     * @param {object} row 已解析的日志行。
+     * @return {Array<{label:string,tone:string}>} 显示在字段说明之前的状态标记。
+     */
+    function statusTags(row) {
+      if (!row.valid) return [{ label: "帧校验失败", tone: "failure" }];
+      if (row.kind === "ack") return [
+        { label: `ACK ${row.ackLabel}`, tone: row.severity === "bad" ? "failure" : "pending" },
+        { label: `结果 ${row.resultLabel}`, tone: row.resultCode === 0 ? "neutral" : "failure" }
+      ];
+      if (row.kind === "event" || row.kind === "status" && row.page === 3 && row.terminalValid) return [
+        { label: `终态 ${row.eventLabel}`, tone: row.severity === "bad" ? "failure" : "success" },
+        { label: `结果 ${row.resultLabel}`, tone: row.resultCode === 0 ? "success" : "failure" }
+      ];
+      if (row.kind === "status" && row.page === 0) return [
+        { label: `机械臂 ${row.stateLabel}`, tone: row.state === 3 ? "failure" : row.state === 1 || row.state === 2 ? "pending" : row.state === 0 ? "success" : "neutral" },
+        { label: `错误码 ${row.resultLabel}`, tone: row.errorCode === 0 ? "success" : "failure" }
+      ];
+      if (row.kind === "status" && row.page === 5) return [{ label: row.queryLabel, tone: row.queryState > 0 ? "pending" : "neutral" }];
+      if (row.kind === "status" && row.page === 4) return [{ label: row.active ? "Phase 执行中" : "Phase 未执行", tone: row.active ? "pending" : "neutral" }];
+      if (row.kind === "v1" && row.cmd === 0x06 && row.resultCode !== undefined) return [{ label: `参数校验 ${row.resultLabel}`, tone: row.resultCode === 0 ? "success" : "failure" }];
+      return [];
+    }
+
+    /**
+     * 将日志时间转为当天秒数；没有时间戳的行在启用时间筛选时不参与结果。
+     * @param {string} value 日志时间或时间控件中的 HH:mm:ss。
+     * @return {number|null} 当天秒数；无法识别时返回 null。
+     */
+    function timeSeconds(value) {
+      if (!/^\d{2}:\d{2}(?::\d{2})?$/.test(value)) return null;
+      const parts = value.split(":").map(Number);
+      return parts[0] * 3600 + parts[1] * 60 + (parts[2] || 0);
+    }
+
+    /**
+     * 返回一行可关联的 CMD。原请求 CMD 可同时命中 ACK、page3 和 page5，
+     * 0x38 则可命中全部 STATUS_RSP；不把状态响应头的查询 SEQ 当作原动作 SEQ。
+     * @param {object} row 一条串口帧解析结果。
+     * @return {number[]} 可用于 CMD 筛选的命令编号。
+     */
+    function relatedCommands(row) {
+      if (!row.valid) return [];
+      return [...new Set([row.cmd, row.requestCmd, row.cmd === 0x72 ? 0x38 : undefined].filter(value => value !== undefined))];
+    }
+
+    /**
+     * 将 V1 电机结果、V2 RobotArm 结果和帧校验失败分成不同代码域。
+     * @param {object} row 一条串口帧解析结果。
+     * @return {object|null} 筛选值及显示名称；本行没有结果码时返回 null。
+     */
+    function errorOption(row) {
+      if (!row.valid) return { value: "frame", label: "帧长 / 校验错误" };
+      const code = row.errorCode === undefined ? row.resultCode : row.errorCode;
+      if (code === undefined) return null;
+      const domain = row.kind === "v1" ? "v1" : "v2";
+      return { value: `${domain}:${code}`, label: `${domain.toUpperCase()} 0x${code.toString(16).toUpperCase().padStart(2, "0")} · ${row.resultLabel}` };
+    }
+
+    /**
+     * 抽取协议中的实际状态值供筛选，区分 ACK、动作终态、机械臂状态和任务查询状态。
+     * @param {object} row 一条有效串口帧解析结果。
+     * @return {object|null} 状态筛选项；没有状态字段时返回 null。
+     */
+    function stateOption(row) {
+      if (!row.valid) return null;
+      if (row.kind === "ack") return { value: `ack:${row.ack}`, label: `ACK ${row.ackLabel}` };
+      if (row.kind === "event" || row.kind === "status" && row.page === 3 && row.terminalValid) return { value: `event:${row.event}`, label: `终态 ${row.eventLabel}` };
+      if (row.kind === "status" && row.page === 3) return { value: "terminal:none", label: "尚无终态" };
+      if (row.kind === "status" && row.page === 0) return { value: `arm:${row.state}`, label: `机械臂 ${row.stateLabel}` };
+      if (row.kind === "status" && row.page === 4) return { value: `phase:${Number(row.active)}`, label: row.active ? "Phase 执行中" : "Phase 未执行" };
+      if (row.kind === "status" && row.page === 5) return { value: `query:${row.queryState}`, label: `任务查询 ${row.queryLabel}` };
+      if (row.kind === "v1" && row.cmd === 0x06 && row.resultCode !== undefined) return { value: `motor:${row.resultCode}`, label: `电机参数校验 ${row.resultLabel}` };
+      return null;
+    }
+
+    /**
+     * 保留仍存在于新日志中的筛选值，重建 CMD、错误码和状态选项。
+     * @param {Array<object>} rows 新一次解析得到的完整日志行。
+     */
+    function populateFilters(rows) {
+      const commandSet = new Set(); const errorMap = new Map(); const stateMap = new Map();
+      // 1. 只用日志中实际出现的命令和状态构建选项，避免提供无结果的固定列表。
+      rows.forEach(row => {
+        relatedCommands(row).forEach(cmd => commandSet.add(cmd));
+        const error = errorOption(row); if (error) errorMap.set(error.value, error.label);
+        const state = stateOption(row); if (state) stateMap.set(state.value, state.label);
+      });
+      const groups = [
+        ["cmdFilter", "全部 CMD", [...commandSet].sort((a, b) => a - b).map(cmd => ({ value: String(cmd), label: `0x${cmd.toString(16).toUpperCase().padStart(2, "0")} · ${RobotArmLogDecoder.commandName(cmd)}` }))],
+        ["errorFilter", "全部代码", [...errorMap].map(([value, label]) => ({ value, label })).sort((a, b) => a.label.localeCompare(b.label))],
+        ["statusFilter", "全部状态", [...stateMap].map(([value, label]) => ({ value, label })).sort((a, b) => a.label.localeCompare(b.label, "zh-CN"))]
+      ];
+      // 2. 换日志时只保留仍可用的筛选值，避免旧错误码让新日志意外变空。
+      groups.forEach(([id, allLabel, options]) => {
+        const select = document.getElementById(id); const previous = select.value;
+        const entries = [{ value: "all", label: allLabel }, ...options];
+        select.replaceChildren(...entries.map(item => { const option = element("option", item.label); option.value = item.value; return option; }));
+        select.value = entries.some(item => item.value === previous) ? previous : "all";
+      });
+    }
+
+    /**
+     * 组合所有筛选条件；时间区间两端均包含，开始晚于结束时按跨午夜处理。
+     * @param {object} row 待检查的单条日志。
+     * @return {boolean} true 表示应在逐帧表中显示。
+     */
+    function matchesFilters(row) {
+      // 1. CMD、结果码和状态都按解析字段匹配，不能用摘要文字模糊搜索。
+      const category = document.getElementById("rowFilter").value;
+      const cmd = document.getElementById("cmdFilter").value;
+      const error = document.getElementById("errorFilter").value;
+      const state = document.getElementById("statusFilter").value;
+      if (category !== "all" && rowTone(row) !== category) return false;
+      if (cmd !== "all" && !relatedCommands(row).includes(Number(cmd))) return false;
+      if (error !== "all" && errorOption(row)?.value !== error) return false;
+      if (state !== "all" && stateOption(row)?.value !== state) return false;
+      // 2. 日志只有时分秒；起始晚于结束表示查询跨午夜区间。
+      const start = timeSeconds(document.getElementById("timeStart").value);
+      const end = timeSeconds(document.getElementById("timeEnd").value);
+      if (start === null && end === null) return true;
+      const current = timeSeconds(row.time);
+      if (current === null) return false;
+      if (start !== null && end !== null && start > end) return current >= start || current <= end;
+      return (start === null || current >= start) && (end === null || current <= end);
+    }
+
+    /**
+     * 将解析后的请求生命周期显示为表格，终态仅采用对应原 CMD/SEQ。
+     * @param {Array<object>} tasks 已关联请求、ACK 和终态的动作列表。
+     */
+    function renderTasks(tasks) {
+      const host = document.getElementById("tasks");
+      host.replaceChildren();
+      if (!tasks.length) { host.append(element("p", "没有可关联的 RobotArm 动作请求。", "hint")); return; }
+      const table = element("table", ""); const head = element("tr", "");
+      ["日志时间", "原请求", "观察到的结果"].forEach(label => head.append(element("th", label)));
+      table.append(head);
+      tasks.forEach(task => {
+        const tr = element("tr", "", `tone-${task.outcome}`);
+        tr.append(element("td", task.time), element("td", task.title));
+        const status = element("td", "");
+        status.append(tag(task.outcome === "failure" ? "失败" : task.outcome === "success" ? "成功" : "待确认", task.outcome), element("span", task.status));
+        tr.append(status); table.append(tr);
+      });
+      host.append(table);
+    }
+
+    /**
+     * 按所选分类显示逐帧校验结果和硬件语义；无效帧不参与状态推断。
+     * @param {Array<object>} rows 日志中按出现顺序排列的帧解析结果。
+     */
+    function renderRows(rows) {
+      const host = document.getElementById("rows"); host.replaceChildren();
+      const visibleRows = rows.filter(matchesFilters);
+      document.getElementById("filterCount").textContent = `显示 ${visibleRows.length} / ${rows.length} 条；多个条件同时生效，时间含起止秒`;
+      if (!visibleRows.length) { host.append(element("p", rows.length ? "当前筛选条件没有匹配记录。" : "未找到 AA 开头的完整 HEX 帧。", "hint")); return; }
+      const table = element("table", ""); const head = element("tr", "");
+      ["行 / 时间", "方向", "协议 / 校验", "解析", "详细字段"].forEach(label => head.append(element("th", label)));
+      table.append(head);
+      visibleRows.forEach(row => {
+        const tone = rowTone(row);
+        const tr = element("tr", "", `tone-${tone}`);
+        const summaryCell = element("td", "");
+        if (tone !== "neutral") summaryCell.append(tag(tone === "failure" ? "失败 / 错误" : tone === "success" ? "成功 / 正常" : "待确认", tone));
+        summaryCell.append(element("span", row.summary));
+        tr.append(element("td", `${row.line} / ${row.time}`), element("td", row.direction), element("td", `${row.protocol} / ${row.valid ? "正确" : "错误"}`, row.valid ? "muted" : "bad"), summaryCell);
+        const detail = element("td", row.details);
+        const tags = statusTags(row);
+        if (tags.length) { const group = element("div", "", "status-tags"); tags.forEach(item => group.append(tag(item.label, item.tone))); detail.prepend(group); }
+        const more = element("details", ""); more.append(element("summary", "原始帧"), element("code", row.raw)); detail.append(more); tr.append(detail); table.append(tr);
+      });
+      host.append(table);
+    }
+
+    /**
+     * 单独列出 CRC、帧格式、请求拒绝和固件报告的错误终态。
+     * @param {Array<object>} issues 已确认的错误记录，重复上报仍保留原日志行号。
+     */
+    function renderIssues(issues) {
+      const host = document.getElementById("issues"); host.replaceChildren();
+      if (!issues.length) { host.append(element("p", "日志中没有发现可识别的协议错误或失败结果。", "ok")); return; }
+      const table = element("table", ""); const head = element("tr", "");
+      ["行 / 时间", "异常", "说明"].forEach(label => head.append(element("th", label)));
+      table.append(head);
+      issues.forEach(issue => { const tr = element("tr", "", "tone-failure"); tr.append(element("td", `${issue.line} / ${issue.time}`), element("td", issue.summary, "bad"), element("td", issue.details)); table.append(tr); });
+      host.append(table);
+    }
+
+    /** 根据最后一次有效 page0 快照显示可确认的日志时刻状态。 */
+    function render() {
+      const data = RobotArmLogDecoder.decode(input.value);
+      const cards = document.getElementById("cards"); cards.replaceChildren();
+      const latest = data.latestStatus;
+      const latestTask = data.tasks.at(-1);
+      const items = [
+        ["识别帧", `${data.rows.length} 条`, "neutral"],
+        ["校验或故障", `${data.issues.length} 条`, data.issues.length ? "failure" : "success"],
+        ["请求动作", `${data.tasks.length} 条`, "neutral"],
+        ["最后状态快照", latest ? latest.summary.replace("状态页 0 · ", "") : "未见 page0", latest ? rowTone(latest) : "neutral"],
+        ["最后请求结果", latestTask ? latestTask.status : "未见动作请求", latestTask ? latestTask.outcome : "neutral"]
+      ];
+      items.forEach(([label, value, tone]) => { const card = element("div", "", `card tone-${tone}`); card.append(element("span", label), element("strong", value)); cards.append(card); });
+      document.getElementById("snapshotNote").textContent = latest ? `最后有效 page0：日志 ${latest.time}，第 ${latest.line} 行。${latest.details}。这是日志快照，不能代表此刻设备仍处于该状态。` : "没有有效 page0 状态响应，无法判断机械臂的整体状态；请求结果只说明已观察到的 ACK 或终态。";
+      currentRows = data.rows;
+      populateFilters(currentRows);
+      renderTasks(data.tasks); renderIssues(data.issues); renderRows(currentRows);
+    }
+
+    document.getElementById("analyze").addEventListener("click", render);
+    ["rowFilter", "cmdFilter", "errorFilter", "statusFilter", "timeStart", "timeEnd"].forEach(id => {
+      document.getElementById(id).addEventListener("change", () => renderRows(currentRows));
+    });
+    document.getElementById("resetFilters").addEventListener("click", () => {
+      ["rowFilter", "cmdFilter", "errorFilter", "statusFilter"].forEach(id => { document.getElementById(id).value = "all"; });
+      document.getElementById("timeStart").value = "";
+      document.getElementById("timeEnd").value = "";
+      renderRows(currentRows);
+    });
+    document.getElementById("clear").addEventListener("click", () => { input.value = ""; render(); });
+    document.getElementById("file").addEventListener("change", async event => {
+      const file = event.target.files[0];
+      if (!file) return;
+      input.value = await file.text(); render(); event.target.value = "";
+    });
+    render();
+  </script>
+</body>
+</html>
